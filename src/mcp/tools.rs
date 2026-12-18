@@ -8,6 +8,30 @@ use crate::engine::{clipboard, input, ocr, vision, window, DesktopEngine};
 pub fn tool_definitions() -> Value {
     json!([
         {
+            "name": "desktop_live_state",
+            "description": "Instant real-time desktop state cached by the background LiveMonitor (~8Hz, <1ms lookup). Returns active window, last visual frame change %, exact dirty_rect (where on screen something just changed), time since last change, and recent live event timeline.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "max_events": { "type": "integer", "description": "Number of recent live events to return (default: 15)" },
+                    "include_ocr": { "type": "boolean", "description": "Also run a fast OCR scan on the dirty_rect region if available (default: false)" }
+                }
+            }
+        },
+        {
+            "name": "desktop_wait_change",
+            "description": "Reactive closed-loop wait: blocks until the screen actually changes visually (by at least min_pct%) or focus switches, replacing blind sleep_ms delays. Returns the change event, exact dirty_rect, and optional OCR/UIA snapshot of what changed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since_seq": { "type": "integer", "description": "Wait for events strictly newer than this sequence number (defaults to current seq)" },
+                    "min_pct": { "type": "number", "description": "Minimum visual change percentage on the 32x18 grid (default: 2.0)" },
+                    "timeout_ms": { "type": "integer", "description": "Maximum wait time in ms (default: 5000, max: 30000)" },
+                    "ocr_dirty": { "type": "boolean", "description": "Immediately run fast OCR on the changed dirty_rect (default: false)" }
+                }
+            }
+        },
+        {
             "name": "desktop_ocr",
             "description": "Ultra-fast local Windows.Media.Ocr screen/window text parser (~40-90ms, zero PNG encoding, zero vision tokens). Returns every visible line of text with its exact screen coordinates @(x,y) so you can act immediately without staring at screenshots.",
             "inputSchema": {
@@ -241,6 +265,113 @@ pub fn tool_definitions() -> Value {
 
 pub fn dispatch(engine: &DesktopEngine, name: &str, args: Value) -> Result<Vec<Value>> {
     match name {
+        "desktop_live_state" => {
+            let max_events = args
+                .get("max_events")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15) as usize;
+            let include_ocr = args
+                .get("include_ocr")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let snap = engine.live.snapshot(max_events);
+            let mut out = format!(
+                "[LIVE STATE seq={} | active=\"{}\" [{}] HWND:{:?} | last_change={:.1}% {}ms ago]\n",
+                snap.seq,
+                snap.active_title,
+                snap.active_process,
+                snap.active_hwnd,
+                snap.last_change_pct,
+                snap.last_change_ms_ago
+            );
+            if let Some(ref dr) = snap.last_dirty_rect {
+                out.push_str(&format!(
+                    "Last Dirty Rect: ({},{}) {}x{}\n",
+                    dr.x, dr.y, dr.width, dr.height
+                ));
+            }
+            if !snap.recent_events.is_empty() {
+                out.push_str("Recent Events:\n");
+                for ev in &snap.recent_events {
+                    let dr_str = ev
+                        .dirty_rect
+                        .as_ref()
+                        .map(|d| format!(" rect=({},{}) {}x{}", d.x, d.y, d.width, d.height))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "  #{} {} {}: {}{}\n",
+                        ev.seq,
+                        ev.timestamp.format("%H:%M:%S%.3f"),
+                        ev.kind,
+                        ev.summary,
+                        dr_str
+                    ));
+                }
+            }
+            if include_ocr {
+                if let Some(ref dr) = snap.last_dirty_rect {
+                    if let Ok(ocr_res) =
+                        ocr::scan_screen(None, Some((dr.x, dr.y, dr.width, dr.height)))
+                    {
+                        out.push_str("\nDirty-Region OCR:\n");
+                        out.push_str(&ocr_res.format_compact(None, 30));
+                    }
+                }
+            }
+            return Ok(vec![json!({ "type": "text", "text": out })]);
+        }
+        "desktop_wait_change" => {
+            let since_seq = args
+                .get("since_seq")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| engine.live.current_seq());
+            let min_pct = args
+                .get("min_pct")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(2.0) as f32;
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(5000);
+            let ocr_dirty = args
+                .get("ocr_dirty")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            match engine.live.wait_for_change(since_seq, min_pct, timeout_ms) {
+                Some(ev) => {
+                    let mut out = format!(
+                        "[CHANGE DETECTED #{} {}]: {}",
+                        ev.seq, ev.kind, ev.summary
+                    );
+                    if let Some(ref dr) = ev.dirty_rect {
+                        out.push_str(&format!(
+                            " | dirty_rect=({},{}) {}x{}",
+                            dr.x, dr.y, dr.width, dr.height
+                        ));
+                        if ocr_dirty {
+                            if let Ok(ocr_res) =
+                                ocr::scan_screen(None, Some((dr.x, dr.y, dr.width, dr.height)))
+                            {
+                                out.push('\n');
+                                out.push_str(&ocr_res.format_compact(None, 30));
+                            }
+                        }
+                    }
+                    return Ok(vec![json!({ "type": "text", "text": out })]);
+                }
+                None => {
+                    return Ok(vec![json!({
+                        "type": "text",
+                        "text": format!(
+                            "[NO CHANGE after {}ms (since seq={}, min_pct={:.1}%)]",
+                            timeout_ms, since_seq, min_pct
+                        )
+                    })]);
+                }
+            }
+        }
         "desktop_ocr" => {
             let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
             let filter = args.get("filter").and_then(|v| v.as_str());
@@ -513,12 +644,20 @@ pub fn dispatch(engine: &DesktopEngine, name: &str, args: Value) -> Result<Vec<V
                 other => return Err(anyhow!("Unknown cursor action: {}", other)),
             };
 
+            engine.live.record_action(&msg);
             return Ok(vec![json!({ "type": "text", "text": msg })]);
         }
         _ => {}
     }
 
     let text = dispatch_text(engine, name, args)?;
+    if matches!(
+        name,
+        "desktop_act" | "desktop_hotkey" | "desktop_type" | "desktop_window" | "desktop_clipboard"
+    ) {
+        let short = text.lines().next().unwrap_or(&text);
+        engine.live.record_action(format!("{}: {}", name, short));
+    }
     Ok(vec![json!({ "type": "text", "text": text })])
 }
 

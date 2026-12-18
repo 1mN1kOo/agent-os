@@ -75,12 +75,14 @@ pub async fn run_http(
         .route("/mcp", post(handle_streamable_mcp))
         .route("/sse", get(handle_sse))
         .route("/messages", post(handle_sse_message))
+        .route("/live", get(handle_live_sse))
         .with_state(state);
 
     let addr = format!("{}:{}", host, port);
     info!("agent-os MCP HTTP/SSE server listening on http://{}", addr);
     info!("  Streamable HTTP endpoint: http://{}/mcp", addr);
     info!("  Legacy SSE endpoint:      http://{}/sse", addr);
+    info!("  Live perception stream:   http://{}/live", addr);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     axum::serve(listener, app).await?;
@@ -191,4 +193,28 @@ async fn handle_sse_message(
         }
     }
     StatusCode::ACCEPTED
+}
+
+/// Real-time SSE stream of live desktop perception events (focus, frame_change, dirty_rect, actions).
+async fn handle_live_sse(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    check_request_security(&headers, state.auth_token.as_ref())?;
+
+    let initial_snap = state.engine.live.snapshot(10);
+    let init_json = serde_json::to_string(&initial_snap).unwrap_or_default();
+    let init_event = Event::default().event("snapshot").data(init_json);
+
+    let rx = state.engine.live.subscribe();
+    let live_stream = tokio_stream::wrappers::BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(ev) => {
+            let json_str = serde_json::to_string(&ev).ok()?;
+            Some(Ok(Event::default().event(ev.kind).data(json_str)))
+        }
+        Err(_) => None,
+    });
+
+    let init_stream = tokio_stream::once(Ok(init_event));
+    Ok(Sse::new(init_stream.chain(live_stream)).keep_alive(KeepAlive::default()))
 }
