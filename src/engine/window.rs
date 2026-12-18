@@ -169,13 +169,18 @@ pub fn focus_window(hwnd_val: isize) -> Result<()> {
             return Err(anyhow!("Window HWND {} does not exist", hwnd_val));
         }
 
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+        let fg = GetForegroundWindow();
+        let is_iconic = IsIconic(hwnd).as_bool();
+
+        // Fast path: already focused and visible — never touch Z-order (avoids Electron/DWM black flash!)
+        if fg == hwnd && !is_iconic {
+            return Ok(());
         }
 
-        let fg = GetForegroundWindow();
+        if is_iconic {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+
         let fg_tid = if !fg.0.is_null() {
             GetWindowThreadProcessId(fg, None)
         } else {
@@ -188,25 +193,30 @@ pub fn focus_window(hwnd_val: isize) -> Result<()> {
         let attached_target = target_tid != 0 && target_tid != current_tid && target_tid != fg_tid && AttachThreadInput(current_tid, target_tid, true).as_bool();
 
         let _ = BringWindowToTop(hwnd);
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-        );
         let _ = SetForegroundWindow(hwnd);
+
+        // Only use TOPMOST/NOTOPMOST toggle as a last resort if Windows blocked foreground switch
+        if GetForegroundWindow() != hwnd {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
+            let _ = SetForegroundWindow(hwnd);
+        }
 
         if attached_target {
             let _ = AttachThreadInput(current_tid, target_tid, false);
