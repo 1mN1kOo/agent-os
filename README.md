@@ -14,6 +14,7 @@ Whenever an agent interacts with the desktop, a click-through purple neon border
 
 ## Features
 
+- **Observe-First (`desktop_observe`) + Deep UIA (`FindAllBuildCache`)**: Pulls interactive elements from any nesting depth (including Firefox, Chrome, and Electron) in a single COM call, draws purple Set-of-Mark numbered badges (`1, 2, 3...`) onto a ~50ms Win32 PNG screenshot, and returns both the annotated image and `@e1..@eN` handles in one shot.
 - **Semantic UIA tree + diff mode**: `desktop_snapshot` returns a compact accessibility tree with `@eN` handles. Pass `diff_only: true` or `return_diff: true` to receive only what changed between steps. Password fields (`IsPassword`) are redacted as `***[REDACTED]***` and blocked from accidental writes.
 - **Task handoff (`desktop_handoff`)**: A background thread keeps an in-memory ring buffer of recent window switches and clipboard updates so an agent can pick up right where you left off in a single call.
 - **Full mouse & keyboard control**: Left/right/middle clicks, double-click, button hold (`down`, `up`, `hold`), smooth `drag`, Unicode typing, hotkeys, sequences (`ctrl+t, enter`), and key holding (`hold_ms`).
@@ -70,6 +71,7 @@ Endpoints: `http://127.0.0.1:7742/mcp` (Streamable HTTP) and `http://127.0.0.1:7
 
 | Tool | Description |
 | --- | --- |
+| `desktop_observe` | Observe-first: deep UIA (`@e1..@eN`) + Set-of-Mark annotated PNG screenshot in a single call |
 | `desktop_handoff` | Active window, focused element, clipboard preview, recent activity timeline, UI tree |
 | `desktop_windows` | List visible top-level windows (`HWND`, process, title, bounds, state) |
 | `desktop_snapshot` | Semantic UIA tree (`@e1..@eN`) with `filter` and `diff_only` |

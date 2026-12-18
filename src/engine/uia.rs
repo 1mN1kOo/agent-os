@@ -3,32 +3,35 @@ use std::collections::HashMap;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::core::{BSTR, Interface};
+use windows::core::{BSTR, Interface, VARIANT};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, IUIAutomation,
-    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, ScrollAmount_LargeDecrement,
-    ScrollAmount_LargeIncrement, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
-    ScrollAmount_SmallIncrement, ToggleState_Indeterminate, ToggleState_Off, ToggleState_On,
-    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-    UIA_CustomControlTypeId, UIA_DataGridControlTypeId, UIA_DataItemControlTypeId,
-    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
-    UIA_GroupControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+    IUIAutomationCondition, IUIAutomationElement,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationScrollPattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, ScrollAmount_LargeDecrement, ScrollAmount_LargeIncrement,
+    ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
+    ToggleState_Indeterminate, ToggleState_Off, ToggleState_On, TreeScope_Subtree,
+    UIA_BoundingRectanglePropertyId, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_CustomControlTypeId,
+    UIA_DataGridControlTypeId, UIA_DataItemControlTypeId, UIA_DocumentControlTypeId,
+    UIA_EditControlTypeId, UIA_ExpandCollapsePatternId, UIA_GroupControlTypeId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
     UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     UIA_ListControlTypeId, UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId,
-    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_PaneControlTypeId,
+    UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
     UIA_ProgressBarControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId,
     UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId,
     UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId, UIA_StatusBarControlTypeId,
     UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TableControlTypeId,
     UIA_TextControlTypeId, UIA_TitleBarControlTypeId, UIA_TogglePatternId,
     UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
-    UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_ValuePatternId, UIA_ValueValuePropertyId, UIA_WindowControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -60,6 +63,18 @@ impl Default for SnapshotOptions {
 }
 
 #[derive(Debug, Clone)]
+pub struct ElementBox {
+    pub index: usize,
+    pub id: String,
+    pub role: String,
+    pub name: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+#[derive(Debug, Clone)]
 pub struct SnapshotResult {
     pub hwnd: isize,
     pub window_title: String,
@@ -68,6 +83,7 @@ pub struct SnapshotResult {
     pub elapsed_ms: u128,
     pub is_diff: bool,
     pub tree_text: String,
+    pub boxes: Vec<ElementBox>,
 }
 
 #[derive(Debug, Clone)]
@@ -289,29 +305,40 @@ impl WorkerState {
                 .ElementFromHandle(hwnd)
                 .map_err(|e| anyhow!("ElementFromHandle failed for HWND {}: {}", hwnd_val, e))?
         };
-        let walker = unsafe {
-            self.automation
-                .ControlViewWalker()
-                .map_err(|e| anyhow!("ControlViewWalker failed: {}", e))?
-        };
 
         self.cache.clear();
         self.last_hwnd = Some(hwnd_val);
 
         let mut lines = Vec::with_capacity(128);
+        let mut boxes = Vec::with_capacity(128);
         let mut counter = 0usize;
         let filter_lower = opts.filter.as_ref().map(|f| f.to_lowercase());
 
-        self.walk_element(
-            &walker,
+        // Fast path: FindAllBuildCache penetrates arbitrary depth (Firefox, Chrome, Electron) in one COM call
+        let used_fast = self.fast_find_all_cached(
             &root,
-            0,
-            0,
             &opts,
             filter_lower.as_deref(),
             &mut counter,
             &mut lines,
+            &mut boxes,
         );
+
+        if !used_fast || counter == 0 {
+            if let Ok(walker) = unsafe { self.automation.ControlViewWalker() } {
+                self.walk_element(
+                    &walker,
+                    &root,
+                    0,
+                    0,
+                    &opts,
+                    filter_lower.as_deref(),
+                    &mut counter,
+                    &mut lines,
+                    &mut boxes,
+                );
+            }
+        }
 
         let elapsed_ms = start.elapsed().as_millis();
 
@@ -339,7 +366,181 @@ impl WorkerState {
             elapsed_ms,
             is_diff,
             tree_text,
+            boxes,
         })
+    }
+
+    fn fast_find_all_cached(
+        &mut self,
+        root: &IUIAutomationElement,
+        opts: &SnapshotOptions,
+        filter_lower: Option<&str>,
+        counter: &mut usize,
+        lines: &mut Vec<String>,
+        boxes: &mut Vec<ElementBox>,
+    ) -> bool {
+        unsafe {
+            let Ok(cache_req) = self.automation.CreateCacheRequest() else {
+                return false;
+            };
+            let _ = cache_req.AddProperty(UIA_NamePropertyId);
+            let _ = cache_req.AddProperty(UIA_ControlTypePropertyId);
+            let _ = cache_req.AddProperty(UIA_BoundingRectanglePropertyId);
+            let _ = cache_req.AddProperty(UIA_IsEnabledPropertyId);
+            let _ = cache_req.AddProperty(UIA_IsOffscreenPropertyId);
+            let _ = cache_req.AddProperty(UIA_HasKeyboardFocusPropertyId);
+            let _ = cache_req.AddProperty(UIA_IsPasswordPropertyId);
+            let _ = cache_req.AddProperty(UIA_ValueValuePropertyId);
+
+            // Build OR condition across all interactive control types
+            let types = [
+                UIA_ButtonControlTypeId.0,
+                UIA_EditControlTypeId.0,
+                UIA_HyperlinkControlTypeId.0,
+                UIA_ComboBoxControlTypeId.0,
+                UIA_CheckBoxControlTypeId.0,
+                UIA_RadioButtonControlTypeId.0,
+                UIA_TabItemControlTypeId.0,
+                UIA_MenuItemControlTypeId.0,
+                UIA_ListItemControlTypeId.0,
+                UIA_TreeItemControlTypeId.0,
+                UIA_SliderControlTypeId.0,
+                UIA_DataItemControlTypeId.0,
+                UIA_DocumentControlTypeId.0,
+            ];
+
+            let mut combined: Option<IUIAutomationCondition> = None;
+            for ct in types {
+                let var = VARIANT::from(ct);
+                if let Ok(cond) = self
+                    .automation
+                    .CreatePropertyCondition(UIA_ControlTypePropertyId, &var)
+                {
+                    combined = match combined {
+                        None => Some(cond),
+                        Some(prev) => self.automation.CreateOrCondition(&prev, &cond).ok(),
+                    };
+                }
+            }
+            let Some(cond) = combined else {
+                return false;
+            };
+
+            let Ok(arr) = root.FindAllBuildCache(TreeScope_Subtree, &cond, &cache_req) else {
+                return false;
+            };
+            let len = arr.Length().unwrap_or(0);
+            for i in 0..len {
+                if *counter >= opts.max_elements {
+                    break;
+                }
+                let Ok(el) = arr.GetElement(i) else {
+                    continue;
+                };
+                let is_offscreen = el.CachedIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
+                let rect = el.CachedBoundingRectangle().unwrap_or_default();
+                let bw = rect.right - rect.left;
+                let bh = rect.bottom - rect.top;
+                if !opts.include_offscreen && (is_offscreen || bw <= 2 || bh <= 2) {
+                    continue;
+                }
+
+                let ct = el.CachedControlType().map(|c| c.0).unwrap_or(0);
+                let role = control_type_short(ct);
+                let name = el
+                    .CachedName()
+                    .map(|b| clean_str(&b.to_string(), 100))
+                    .unwrap_or_default();
+                let is_enabled = el.CachedIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+                let has_focus = el
+                    .CachedHasKeyboardFocus()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false);
+                let is_password = el.CachedIsPassword().map(|b| b.as_bool()).unwrap_or(false);
+
+                // Skip unnamed generic list/doc containers unless focused
+                if name.is_empty()
+                    && !has_focus
+                    && (ct == UIA_DocumentControlTypeId.0 || ct == UIA_ListItemControlTypeId.0)
+                {
+                    continue;
+                }
+
+                let value = if is_password {
+                    Some("***[REDACTED]***".to_string())
+                } else if ct == UIA_EditControlTypeId.0 || ct == UIA_ComboBoxControlTypeId.0 {
+                    el.GetCachedPropertyValue(UIA_ValueValuePropertyId)
+                        .ok()
+                        .map(|v| clean_str(&v.to_string(), 140))
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                };
+
+                if let Some(q) = filter_lower {
+                    let matched = name.to_lowercase().contains(q)
+                        || role.contains(q)
+                        || value
+                            .as_deref()
+                            .map(|v| v.to_lowercase().contains(q))
+                            .unwrap_or(false);
+                    if !matched {
+                        continue;
+                    }
+                }
+
+                *counter += 1;
+                let idx = *counter;
+                let id = format!("@e{}", idx);
+                let mut line = format!("{} {}", id, role);
+                if !name.is_empty() {
+                    line.push_str(" \"");
+                    line.push_str(&name);
+                    line.push('"');
+                }
+                if let Some(ref v) = value {
+                    if v != &name {
+                        line.push_str(" val=\"");
+                        line.push_str(v);
+                        line.push('"');
+                    }
+                }
+                if has_focus {
+                    line.push_str(" [focused]");
+                }
+                if !is_enabled {
+                    line.push_str(" [disabled]");
+                }
+                line.push_str(&format!(
+                    " @({},{})",
+                    (rect.left + rect.right) / 2,
+                    (rect.top + rect.bottom) / 2
+                ));
+
+                lines.push(line);
+                boxes.push(ElementBox {
+                    index: idx,
+                    id: id.clone(),
+                    role: role.to_string(),
+                    name: name.clone(),
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                });
+                self.cache.insert(
+                    id,
+                    CachedNode {
+                        element: el,
+                        role: role.to_string(),
+                        name,
+                        rect,
+                        is_password,
+                    },
+                );
+            }
+            true
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -353,6 +554,7 @@ impl WorkerState {
         filter_lower: Option<&str>,
         counter: &mut usize,
         lines: &mut Vec<String>,
+        boxes: &mut Vec<ElementBox>,
     ) {
         if depth > opts.max_depth || *counter >= opts.max_elements {
             return;
@@ -475,6 +677,18 @@ impl WorkerState {
                 }
 
                 lines.push(line);
+                if (rect.right - rect.left) > 2 && (rect.bottom - rect.top) > 2 {
+                    boxes.push(ElementBox {
+                        index: *counter,
+                        id: id.clone(),
+                        role: role.to_string(),
+                        name: name.clone(),
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    });
+                }
                 self.cache.insert(
                     id,
                     CachedNode {
@@ -504,6 +718,7 @@ impl WorkerState {
                 filter_lower,
                 counter,
                 lines,
+                boxes,
             );
             child = unsafe { walker.GetNextSiblingElement(&c).ok() };
         }

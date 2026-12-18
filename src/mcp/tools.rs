@@ -8,6 +8,21 @@ use crate::engine::{clipboard, input, vision, window, DesktopEngine};
 pub fn tool_definitions() -> Value {
     json!([
         {
+            "name": "desktop_observe",
+            "description": "Observe-first unified call: captures BOTH the deep UIA semantic elements (@e1..@eN with coordinates) AND a Set-of-Mark annotated PNG screenshot with numbered purple badges (1, 2, 3...) drawn directly onto the UI elements. Use this BEFORE acting so you see the screen and exact @eN handles in one shot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hwnd": { "type": "integer", "description": "Optional target window HWND (defaults to active foreground window)" },
+                    "filter": { "type": "string", "description": "Optional case-insensitive filter on element name/role" },
+                    "annotate": { "type": "boolean", "description": "Draw Set-of-Mark purple boxes & numbers on the screenshot (default: true)" },
+                    "max_elements": { "type": "integer", "description": "Maximum interactive elements (default: 80)" },
+                    "max_width": { "type": "integer", "description": "Max screenshot width in pixels (default: 1280)" },
+                    "save_path": { "type": "string", "description": "Optional local file path to also save the annotated PNG" }
+                }
+            }
+        },
+        {
             "name": "desktop_handoff",
             "description": "Instant task handoff: returns the active window, currently focused UI element, recent user window/clipboard activity timeline, clipboard text preview, and a compact semantic UI tree of the active window so the agent can immediately continue where the user left off.",
             "inputSchema": {
@@ -179,6 +194,54 @@ pub fn tool_definitions() -> Value {
 
 pub fn dispatch(engine: &DesktopEngine, name: &str, args: Value) -> Result<Vec<Value>> {
     match name {
+        "desktop_observe" => {
+            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
+            let filter = args.get("filter").and_then(|v| v.as_str()).map(String::from);
+            let annotate = args.get("annotate").and_then(|v| v.as_bool()).unwrap_or(true);
+            let max_elements = args
+                .get("max_elements")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(80) as usize;
+            let max_width = args
+                .get("max_width")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1280) as u32;
+            let save_path = args.get("save_path").and_then(|v| v.as_str());
+
+            engine.overlay.notify_activity("observing screen");
+            let snap = engine.uia.snapshot(SnapshotOptions {
+                hwnd,
+                max_depth: 16,
+                max_elements,
+                diff_only: false,
+                filter,
+                include_offscreen: false,
+            })?;
+
+            let boxes = if annotate { snap.boxes.as_slice() } else { &[] };
+            let shot = vision::capture_annotated_screen(Some(snap.hwnd), max_width, boxes, save_path)?;
+
+            let summary = format!(
+                "[OBSERVE \"{}\" ({}) HWND:{} | {} elements ({}ms) + {}x{} annotated PNG ({}ms)]\n{}",
+                snap.window_title,
+                snap.process_name,
+                snap.hwnd,
+                snap.element_count,
+                snap.elapsed_ms,
+                shot.width,
+                shot.height,
+                shot.elapsed_ms,
+                snap.tree_text
+            );
+            return Ok(vec![
+                json!({ "type": "text", "text": summary }),
+                json!({
+                    "type": "image",
+                    "data": shot.png_base64,
+                    "mimeType": "image/png"
+                }),
+            ]);
+        }
         "desktop_screenshot" => {
             let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
             let max_width = args
