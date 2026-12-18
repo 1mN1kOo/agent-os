@@ -241,6 +241,22 @@ pub fn mouse_scroll(x: i32, y: i32, delta: i32) -> Result<()> {
 }
 
 pub fn type_unicode(text: &str) -> Result<()> {
+    // Win11 RichEdit / Notepad drops or corrupts rapid KEYEVENTF_UNICODE bursts.
+    // For multi-char/multi-line text, paste atomically via clipboard and restore the user's clipboard.
+    if text.chars().count() > 10 || text.contains('\n') {
+        let prev = crate::engine::clipboard::get_text().ok();
+        if crate::engine::clipboard::set_text(text).is_ok() {
+            let res = send_hotkey("ctrl+v");
+            thread::sleep(Duration::from_millis(60));
+            if let Some(old_text) = prev {
+                let _ = crate::engine::clipboard::set_text(&old_text);
+            }
+            if res.is_ok() {
+                return Ok(());
+            }
+        }
+    }
+
     let mut inputs = Vec::with_capacity(text.len() * 2);
     for code_unit in text.encode_utf16() {
         if code_unit == '\n' as u16 {
@@ -276,8 +292,13 @@ pub fn type_unicode(text: &str) -> Result<()> {
             },
         });
     }
-    for chunk in inputs.chunks(120) {
+    // For longer / multi-line text, Win11 apps (e.g. Notepad RichEdit) can drop bursts of KEYEVENTF_UNICODE.
+    // Send character-by-character with a tiny yield so every keystroke lands reliably.
+    for chunk in inputs.chunks(2) {
         send_inputs(chunk)?;
+        if text.chars().count() > 8 {
+            thread::sleep(Duration::from_millis(3));
+        }
     }
     Ok(())
 }
