@@ -43,6 +43,15 @@ enum Commands {
     },
     /// List all visible top-level windows
     Windows,
+    /// Fast local Windows OCR scan of the active screen/window
+    Ocr {
+        #[arg(long)]
+        hwnd: Option<isize>,
+        #[arg(long)]
+        filter: Option<String>,
+        #[arg(long, default_value_t = 120)]
+        max_items: usize,
+    },
     /// Preview the neon edge glow and warning banner overlay
     Overlay {
         #[arg(long, default_value_t = 5)]
@@ -110,6 +119,14 @@ async fn main() -> Result<()> {
                     if w.is_focused { " [focused]" } else { "" }
                 );
             }
+        }
+        Commands::Ocr {
+            hwnd,
+            filter,
+            max_items,
+        } => {
+            let res = crate::engine::ocr::scan_screen(hwnd, None)?;
+            print!("{}", res.format_compact(filter.as_deref(), max_items));
         }
         Commands::Overlay { seconds, label } => {
             let engine = DesktopEngine::new()?;

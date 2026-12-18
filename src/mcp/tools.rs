@@ -3,10 +3,56 @@ use serde_json::{json, Value};
 
 use crate::engine::uia::{ActRequest, SnapshotOptions, WaitRequest};
 use crate::engine::window::WindowRect;
-use crate::engine::{clipboard, input, vision, window, DesktopEngine};
+use crate::engine::{clipboard, input, ocr, vision, window, DesktopEngine};
 
 pub fn tool_definitions() -> Value {
     json!([
+        {
+            "name": "desktop_ocr",
+            "description": "Ultra-fast local Windows.Media.Ocr screen/window text parser (~40-90ms, zero PNG encoding, zero vision tokens). Returns every visible line of text with its exact screen coordinates @(x,y) so you can act immediately without staring at screenshots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hwnd": { "type": "integer", "description": "Optional target window HWND (defaults to full primary screen)" },
+                    "filter": { "type": "string", "description": "Optional case-insensitive substring filter" },
+                    "max_items": { "type": "integer", "description": "Maximum lines to return (default: 120)" },
+                    "x": { "type": "integer", "description": "Optional region X" },
+                    "y": { "type": "integer", "description": "Optional region Y" },
+                    "width": { "type": "integer", "description": "Optional region width" },
+                    "height": { "type": "integer", "description": "Optional region height" }
+                }
+            }
+        },
+        {
+            "name": "desktop_click_text",
+            "description": "Find visible text on screen using fast local Windows OCR and immediately click (or double-click/right-click) its exact center without needing a screenshot round-trip.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["text"],
+                "properties": {
+                    "text": { "type": "string", "description": "Text to locate and click (exact match preferred, substring fallback)" },
+                    "hwnd": { "type": "integer", "description": "Optional target window HWND" },
+                    "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default: left)" },
+                    "double": { "type": "boolean", "description": "Double-click instead of single click (default: false)" }
+                }
+            }
+        },
+        {
+            "name": "desktop_batch",
+            "description": "Execute a sequence of desktop actions (focus, click_text, act, cursor, hotkey, type, clipboard, sleep, snapshot, ocr) in a SINGLE MCP round-trip for maximum speed.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["steps"],
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "description": "Ordered list of { \"tool\": \"desktop_...\", \"args\": { ... } } or { \"sleep_ms\": 150 }",
+                        "items": { "type": "object" }
+                    },
+                    "stop_on_error": { "type": "boolean", "description": "Stop immediately if any step fails (default: true)" }
+                }
+            }
+        },
         {
             "name": "desktop_observe",
             "description": "Observe-first unified call: captures BOTH the deep UIA semantic elements (@e1..@eN with coordinates) AND a Set-of-Mark annotated PNG screenshot with numbered purple badges (1, 2, 3...) drawn directly onto the UI elements. Use this BEFORE acting so you see the screen and exact @eN handles in one shot.",
@@ -194,6 +240,119 @@ pub fn tool_definitions() -> Value {
 
 pub fn dispatch(engine: &DesktopEngine, name: &str, args: Value) -> Result<Vec<Value>> {
     match name {
+        "desktop_ocr" => {
+            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
+            let filter = args.get("filter").and_then(|v| v.as_str());
+            let max_items = args
+                .get("max_items")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120) as usize;
+            let region = match (
+                args.get("x").and_then(|v| v.as_i64()),
+                args.get("y").and_then(|v| v.as_i64()),
+                args.get("width").and_then(|v| v.as_i64()),
+                args.get("height").and_then(|v| v.as_i64()),
+            ) {
+                (Some(x), Some(y), Some(w), Some(h)) => Some((x as i32, y as i32, w as i32, h as i32)),
+                _ => None,
+            };
+            engine.overlay.notify_activity("fast OCR scan");
+            let res = ocr::scan_screen(hwnd, region)?;
+            return Ok(vec![json!({
+                "type": "text",
+                "text": res.format_compact(filter, max_items)
+            })]);
+        }
+        "desktop_click_text" => {
+            let query = args
+                .get("text")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow!("Missing required parameter 'text'"))?;
+            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
+            let btn_name = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+            let btn = input::MouseButton::from_str(btn_name);
+            let count = if args.get("double").and_then(|v| v.as_bool()).unwrap_or(false) {
+                2
+            } else {
+                1
+            };
+            engine.overlay.notify_activity(format!("click \"{}\"", query));
+            let res = ocr::scan_screen(hwnd, None)?;
+            let item = res.find_first(query).ok_or_else(|| {
+                anyhow!(
+                    "Text '{}' not found via OCR ({} lines scanned in {}ms)",
+                    query,
+                    res.items.len(),
+                    res.total_ms
+                )
+            })?;
+            engine.overlay.move_cursor(item.cx, item.cy, true);
+            input::mouse_click(item.cx, item.cy, btn, count)?;
+            return Ok(vec![json!({
+                "type": "text",
+                "text": format!(
+                    "OK [OCR {}ms]: clicked \"{}\" ({}) at ({}, {})",
+                    res.total_ms, item.text, btn_name, item.cx, item.cy
+                )
+            })]);
+        }
+        "desktop_batch" => {
+            let steps = args
+                .get("steps")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("Missing required array 'steps'"))?;
+            let stop_on_error = args
+                .get("stop_on_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let t0 = std::time::Instant::now();
+            let mut log = Vec::with_capacity(steps.len());
+
+            for (idx, step) in steps.iter().enumerate() {
+                if let Some(ms) = step.get("sleep_ms").and_then(|v| v.as_u64()) {
+                    std::thread::sleep(std::time::Duration::from_millis(ms.min(10_000)));
+                    log.push(format!("{}. sleep {}ms", idx + 1, ms));
+                    continue;
+                }
+                let tool = step
+                    .get("tool")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Step {} missing 'tool' or 'sleep_ms'", idx + 1))?;
+                if tool == "desktop_batch" {
+                    return Err(anyhow!("Nested desktop_batch is not allowed"));
+                }
+                let sub_args = step.get("args").cloned().unwrap_or_else(|| json!({}));
+                match dispatch(engine, tool, sub_args) {
+                    Ok(content) => {
+                        let first_text = content
+                            .iter()
+                            .find_map(|c| c.get("text").and_then(|t| t.as_str()))
+                            .unwrap_or("ok");
+                        log.push(format!("{}. {} -> {}", idx + 1, tool, first_text));
+                    }
+                    Err(e) => {
+                        log.push(format!("{}. {} -> ERROR: {}", idx + 1, tool, e));
+                        if stop_on_error {
+                            return Err(anyhow!(
+                                "Batch aborted at step {} ({}ms):\n{}",
+                                idx + 1,
+                                t0.elapsed().as_millis(),
+                                log.join("\n")
+                            ));
+                        }
+                    }
+                }
+            }
+            return Ok(vec![json!({
+                "type": "text",
+                "text": format!(
+                    "[BATCH {} steps completed in {}ms]\n{}",
+                    steps.len(),
+                    t0.elapsed().as_millis(),
+                    log.join("\n")
+                )
+            })]);
+        }
         "desktop_observe" => {
             let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
             let filter = args.get("filter").and_then(|v| v.as_str()).map(String::from);

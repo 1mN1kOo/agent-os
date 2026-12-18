@@ -14,6 +14,8 @@ Whenever an agent interacts with the desktop, a click-through purple neon border
 
 ## Features
 
+- **Fast local Windows OCR (`desktop_ocr`, `desktop_click_text`)**: Runs built-in `Windows.Media.Ocr` directly on raw `BitBlt` BGRA memory (no PNG encoding, no external dependencies, no VLM image tokens). Parses a full 2560x1440 screen into text lines with exact `@(x,y)` coordinates in **~160 ms** (faster on single windows/regions), and lets agents click visible text directly in one call.
+- **Single-round-trip batching (`desktop_batch`)**: Execute a whole sequence (`focus` -> `click_text` -> `type` -> `hotkey` -> `sleep_ms` -> `ocr` / `snapshot`) in one MCP call instead of burning multiple LLM turns.
 - **Observe-First (`desktop_observe`) + Deep UIA (`FindAllBuildCache`)**: Pulls interactive elements from any nesting depth (including Firefox, Chrome, and Electron) in a single COM call, draws purple Set-of-Mark numbered badges (`1, 2, 3...`) onto a ~50ms Win32 PNG screenshot, and returns both the annotated image and `@e1..@eN` handles in one shot.
 - **Semantic UIA tree + diff mode**: `desktop_snapshot` returns a compact accessibility tree with `@eN` handles. Pass `diff_only: true` or `return_diff: true` to receive only what changed between steps. Password fields (`IsPassword`) are redacted as `***[REDACTED]***` and blocked from accidental writes.
 - **Task handoff (`desktop_handoff`)**: A background thread keeps an in-memory ring buffer of recent window switches and clipboard updates so an agent can pick up right where you left off in a single call.
@@ -71,6 +73,9 @@ Endpoints: `http://127.0.0.1:7742/mcp` (Streamable HTTP) and `http://127.0.0.1:7
 
 | Tool | Description |
 | --- | --- |
+| `desktop_ocr` | Fast local `Windows.Media.Ocr` parser returning visible text + exact `@(x,y)` coordinates (~160 ms on 1440p) |
+| `desktop_click_text` | Locate visible text via local OCR and immediately click its center |
+| `desktop_batch` | Run multiple desktop actions in a single MCP round-trip |
 | `desktop_observe` | Observe-first: deep UIA (`@e1..@eN`) + Set-of-Mark annotated PNG screenshot in a single call |
 | `desktop_handoff` | Active window, focused element, clipboard preview, recent activity timeline, UI tree |
 | `desktop_windows` | List visible top-level windows (`HWND`, process, title, bounds, state) |

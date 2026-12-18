@@ -1,6 +1,7 @@
 pub mod clipboard;
 pub mod handoff;
 pub mod input;
+pub mod ocr;
 pub mod overlay;
 pub mod uia;
 pub mod vision;
