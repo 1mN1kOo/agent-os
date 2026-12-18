@@ -1,4 +1,5 @@
 use anyhow::Result;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::{Arc, Mutex};
@@ -21,8 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-const DEFAULT_LABEL: &str = "Agent управляет ПК";
+const DEFAULT_LABEL: &str = "Agent is controlling PC";
 const AUTO_HIDE_SECS: u64 = 8;
+const TRAIL_LEN: usize = 8;
 
 struct OverlayState {
     pinned: bool,
@@ -30,10 +32,10 @@ struct OverlayState {
     label: String,
     action: Option<String>,
     dirty_text: bool,
-    // Virtual agent cursor (independent from user's OS cursor)
     cursor_visible: bool,
     cursor_pos: (f32, f32),
     cursor_target: (f32, f32),
+    cursor_trail: VecDeque<(f32, f32)>,
     click_ripple: Option<(f32, f32, Instant)>,
 }
 
@@ -53,6 +55,7 @@ impl ScreenOverlay {
             cursor_visible: false,
             cursor_pos: (640.0, 360.0),
             cursor_target: (640.0, 360.0),
+            cursor_trail: VecDeque::with_capacity(TRAIL_LEN + 1),
             click_ripple: None,
         }));
 
@@ -68,7 +71,6 @@ impl ScreenOverlay {
         Self { state }
     }
 
-    /// Pulse the overlay when the agent performs an action (auto-hides after inactivity unless pinned)
     pub fn notify_activity(&self, action: impl Into<String>) {
         let mut s = self.state.lock().unwrap();
         let new_action = Some(action.into());
@@ -79,14 +81,13 @@ impl ScreenOverlay {
         s.visible_until = Some(Instant::now() + Duration::from_secs(AUTO_HIDE_SECS));
     }
 
-    /// Move the independent virtual agent cursor to (x, y) and optionally trigger a click ripple
     pub fn move_cursor(&self, x: i32, y: i32, click: bool) {
         let mut s = self.state.lock().unwrap();
         let tx = x as f32;
         let ty = y as f32;
         if !s.cursor_visible {
-            // Start slightly offset so the user sees a smooth glide-in
-            s.cursor_pos = ((tx - 80.0).max(20.0), (ty - 60.0).max(20.0));
+            s.cursor_pos = ((tx - 90.0).max(20.0), (ty - 70.0).max(20.0));
+            s.cursor_trail.clear();
             s.cursor_visible = true;
         }
         s.cursor_target = (tx, ty);
@@ -96,7 +97,6 @@ impl ScreenOverlay {
         s.visible_until = Some(Instant::now() + Duration::from_secs(AUTO_HIDE_SECS));
     }
 
-    /// Explicitly show/hide/pin the overlay and optionally customize the banner text
     pub fn configure(&self, visible: bool, label: Option<String>, pinned: Option<bool>) {
         let mut s = self.state.lock().unwrap();
         if let Some(lbl) = label {
@@ -114,6 +114,7 @@ impl ScreenOverlay {
             s.pinned = false;
             s.visible_until = None;
             s.cursor_visible = false;
+            s.cursor_trail.clear();
             s.click_ripple = None;
             s.action = None;
             s.dirty_text = true;
@@ -190,7 +191,8 @@ struct CursorDrawInfo {
     visible: bool,
     x: f32,
     y: f32,
-    ripple: Option<(f32, f32, f32)>, // (x, y, progress 0..1)
+    trail: Vec<(f32, f32)>,
+    ripple: Option<(f32, f32, f32)>,
 }
 
 fn run_overlay_loop(state: Arc<Mutex<OverlayState>>) -> Result<()> {
@@ -232,11 +234,9 @@ fn run_overlay_loop(state: Arc<Mutex<OverlayState>>) -> Result<()> {
         )?;
 
         let mut canvas = DibSurface::new(screen_w, screen_h)?;
-        let pill_max_w = 560i32.min(screen_w - 80);
-        let pill_h = 42i32;
+        let pill_max_w = 580i32.min(screen_w - 80);
+        let pill_h = 44i32;
         let mut text_mask = DibSurface::new(pill_max_w, pill_h)?;
-
-        // Small surface for the "AI" tag next to the virtual cursor
         let mut ai_tag_mask = DibSurface::new(34, 18)?;
 
         let font_name = to_wide("Segoe UI");
@@ -307,14 +307,26 @@ fn run_overlay_loop(state: Arc<Mutex<OverlayState>>) -> Result<()> {
                     _ => s.label.clone(),
                 };
 
-                // Smooth ease-out interpolation of virtual agent cursor
+                let prev_pos = s.cursor_pos;
                 s.cursor_pos.0 += (s.cursor_target.0 - s.cursor_pos.0) * 0.34;
                 s.cursor_pos.1 += (s.cursor_target.1 - s.cursor_pos.1) * 0.34;
 
+                if s.cursor_visible {
+                    let moved = (s.cursor_pos.0 - prev_pos.0).hypot(s.cursor_pos.1 - prev_pos.1);
+                    if moved > 1.2 {
+                        s.cursor_trail.push_back(prev_pos);
+                        while s.cursor_trail.len() > TRAIL_LEN {
+                            s.cursor_trail.pop_front();
+                        }
+                    } else if !s.cursor_trail.is_empty() {
+                        s.cursor_trail.pop_front();
+                    }
+                }
+
                 let ripple = if let Some((rx, ry, rt)) = s.click_ripple {
                     let elapsed = now.duration_since(rt).as_secs_f32();
-                    if elapsed < 0.45 {
-                        Some((rx, ry, elapsed / 0.45))
+                    if elapsed < 0.52 {
+                        Some((rx, ry, elapsed / 0.52))
                     } else {
                         s.click_ripple = None;
                         None
@@ -327,6 +339,7 @@ fn run_overlay_loop(state: Arc<Mutex<OverlayState>>) -> Result<()> {
                     visible: s.cursor_visible,
                     x: s.cursor_pos.0,
                     y: s.cursor_pos.1,
+                    trail: s.cursor_trail.iter().copied().collect(),
                     ripple,
                 };
                 (active, text, dirty, cinfo)
@@ -349,7 +362,7 @@ fn run_overlay_loop(state: Arc<Mutex<OverlayState>>) -> Result<()> {
 
             if needs_text_redraw || !is_shown {
                 let chars = full_text.chars().count() as i32;
-                cached_pill_w = (chars * 9 + 74).clamp(240, pill_max_w);
+                cached_pill_w = (chars * 9 + 76).clamp(240, pill_max_w);
                 render_text_mask(&mut text_mask, &full_text, cached_pill_w, pill_h);
             }
 
@@ -405,7 +418,7 @@ fn render_text_mask(mask: &mut DibSurface, text: &str, pill_w: i32, pill_h: i32)
     mask.pixels_mut().fill(0);
     let mut wide: Vec<u16> = OsStr::new(text).encode_wide().collect();
     let mut rect = RECT {
-        left: 34,
+        left: 36,
         top: 0,
         right: pill_w - 14,
         bottom: pill_h,
@@ -470,12 +483,25 @@ fn blend_over(dst: u32, r: f32, g: f32, b: f32, a: f32) -> u32 {
         | (out_b as u32)
 }
 
-fn neon_color(phase: f32) -> (f32, f32, f32) {
-    let mix = 0.5 + 0.5 * phase.sin();
-    let r = 124.0 * mix;
-    let g = 229.0 * (1.0 - mix) + 77.0 * mix;
-    let b = 255.0;
+/// Rich purple/violet/magenta neon palette:
+/// Deep Electric Violet (#8B5CF6) <-> Vivid Orchid Magenta (#E040FB) <-> Royal Indigo (#6C47FF)
+fn purple_neon(phase: f32) -> (f32, f32, f32) {
+    let s1 = 0.5 + 0.5 * phase.sin();
+    let s2 = 0.5 + 0.5 * (phase * 0.7 + 2.1).cos();
+    let r = 118.0 + 106.0 * s1; // 118 .. 224
+    let g = 52.0 + 48.0 * s2;   // 52  .. 100
+    let b = 245.0 + 10.0 * s1;  // 245 .. 255
     (r, g, b)
+}
+
+fn expand_rect(
+    acc: Option<(usize, usize, usize, usize)>,
+    r: (usize, usize, usize, usize),
+) -> Option<(usize, usize, usize, usize)> {
+    Some(match acc {
+        Some((x0, y0, x1, y1)) => (x0.min(r.0), y0.min(r.1), x1.max(r.2), y1.max(r.3)),
+        None => r,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -494,7 +520,6 @@ fn render_frame(
     let h = canvas.height as usize;
     let px = canvas.pixels_mut();
 
-    // Clear previous virtual cursor + ripple bounding box
     if let Some((x0, y0, x1, y1)) = prev_cursor_rect {
         for y in y0..y1.min(h) {
             let row = y * w;
@@ -502,12 +527,12 @@ fn render_frame(
         }
     }
 
-    let side_glow: usize = 46;
-    let tb_glow: usize = 26;
-    let pulse = 0.78 + 0.22 * (t * 2.6).sin();
+    // Wider, airier purple neon bloom on the sides + soft aura on top/bottom
+    let side_glow: usize = 64;
+    let tb_glow: usize = 34;
+    let pulse = 0.80 + 0.20 * (t * 2.4).sin();
 
-    // Clear edge glow & pill regions
-    let top_clear = tb_glow.max((18 + pill_h + 12) as usize).min(h);
+    let top_clear = tb_glow.max((14 + pill_h + 24) as usize).min(h);
     px[..top_clear * w].fill(0);
     let bot_start = h.saturating_sub(tb_glow);
     px[bot_start * w..].fill(0);
@@ -518,55 +543,60 @@ fn render_frame(
         px[row + rstart..row + w].fill(0);
     }
 
-    // 1. Left & Right glowing borders
+    // 1. Left & Right two-layer purple neon glow (crisp bright rim + smooth wide bloom)
     for y in 0..h {
         let row = y * w;
         let yn = y as f32 / h as f32;
-        let (rl, gl, bl) = neon_color(yn * 3.5 - t * 1.8);
-        let (rr, gr, br) = neon_color(yn * 3.5 + t * 1.8 + 1.4);
+        let wave_l = 0.85 + 0.15 * (yn * 6.0 - t * 2.6).sin();
+        let wave_r = 0.85 + 0.15 * (yn * 6.0 + t * 2.6).sin();
+        let (rl, gl, bl) = purple_neon(yn * 3.8 - t * 1.9);
+        let (rr, gr, br) = purple_neon(yn * 3.8 + t * 1.9 + 1.6);
 
         for x in 0..side_glow.min(w) {
             let d = x as f32 / side_glow as f32;
-            let falloff = (1.0 - d).powf(2.4);
-            let edge_boost = if x < 3 { 0.35 } else { 0.0 };
-            let alpha = ((falloff * 0.58 + edge_boost) * pulse * fade).min(0.92);
-            px[row + x] = premul_bgra(rl, gl, bl, alpha);
+            let bloom = (1.0 - d).powf(2.6) * 0.62;
+            let core = if x < 4 { (1.0 - x as f32 / 4.0) * 0.42 } else { 0.0 };
+            let alpha = ((bloom + core) * wave_l * pulse * fade).min(0.95);
+            // Slight lavender-white highlight on the very first 2 pixels
+            let boost = if x < 2 { 55.0 } else { 0.0 };
+            px[row + x] = premul_bgra(rl + boost, gl + boost, bl, alpha);
         }
 
         for dx in 0..side_glow.min(w) {
             let x = w - 1 - dx;
             let d = dx as f32 / side_glow as f32;
-            let falloff = (1.0 - d).powf(2.4);
-            let edge_boost = if dx < 3 { 0.35 } else { 0.0 };
-            let alpha = ((falloff * 0.58 + edge_boost) * pulse * fade).min(0.92);
-            px[row + x] = premul_bgra(rr, gr, br, alpha);
+            let bloom = (1.0 - d).powf(2.6) * 0.62;
+            let core = if dx < 4 { (1.0 - dx as f32 / 4.0) * 0.42 } else { 0.0 };
+            let alpha = ((bloom + core) * wave_r * pulse * fade).min(0.95);
+            let boost = if dx < 2 { 55.0 } else { 0.0 };
+            px[row + x] = premul_bgra(rr + boost, gr + boost, br, alpha);
         }
     }
 
-    // 2. Top & Bottom subtle glowing borders
+    // 2. Top & Bottom soft violet glow
     for y in 0..tb_glow.min(h) {
         let d = y as f32 / tb_glow as f32;
-        let falloff = (1.0 - d).powf(2.5);
-        let edge_boost = if y < 2 { 0.30 } else { 0.0 };
-        let alpha_base = (falloff * 0.42 + edge_boost) * pulse * fade;
+        let bloom = (1.0 - d).powf(2.6) * 0.44;
+        let core = if y < 3 { (1.0 - y as f32 / 3.0) * 0.34 } else { 0.0 };
+        let alpha_base = (bloom + core) * pulse * fade;
         let row_top = y * w;
         let row_bot = (h - 1 - y) * w;
 
         for x in 0..w {
             let xn = x as f32 / w as f32;
-            let (rt, gt, bt) = neon_color(xn * 4.0 + t * 1.6);
+            let (rt, gt, bt) = purple_neon(xn * 4.2 + t * 1.7);
             px[row_top + x] = blend_over(px[row_top + x], rt, gt, bt, alpha_base);
             px[row_bot + x] = blend_over(px[row_bot + x], rt, gt, bt, alpha_base);
         }
     }
 
-    // 3. Top-Center Pill Banner
+    // 3. Top-Center Glassmorphic Pill Banner with soft purple outer glow
     let pw = pill_w as usize;
     let ph = pill_h as usize;
     let pill_x = (w.saturating_sub(pw)) / 2;
-    let pill_y = 14usize;
+    let pill_y = 16usize;
     let radius = (ph as f32) * 0.5;
-    let (br_r, br_g, br_b) = neon_color(t * 2.0);
+    let halo_pad = 12usize;
 
     let mask_pixels = unsafe {
         std::slice::from_raw_parts(
@@ -576,78 +606,131 @@ fn render_frame(
     };
     let mask_stride = text_mask.width as usize;
 
-    let dot_cx = 20.0f32;
+    let dot_cx = 21.0f32;
     let dot_cy = ph as f32 * 0.5;
-    let dot_pulse = 0.65 + 0.35 * (t * 5.0).sin();
+    let dot_pulse = 0.60 + 0.40 * (t * 4.5).sin();
 
-    for py in 0..ph {
-        let sy = pill_y + py;
-        if sy >= h {
-            break;
-        }
+    let y_start = pill_y.saturating_sub(halo_pad);
+    let y_end = (pill_y + ph + halo_pad).min(h);
+    let x_start = pill_x.saturating_sub(halo_pad);
+    let x_end = (pill_x + pw + halo_pad).min(w);
+
+    for sy in y_start..y_end {
         let row = sy * w;
-        let dy = py as f32 + 0.5 - radius;
+        let py_f = sy as f32 - pill_y as f32 + 0.5;
+        let dy = py_f - radius;
 
-        for px_i in 0..pw {
-            let sx = pill_x + px_i;
-            if sx >= w {
-                break;
-            }
-            let fx = px_i as f32 + 0.5;
-            let dx = if fx < radius {
-                radius - fx
-            } else if fx > pw as f32 - radius {
-                fx - (pw as f32 - radius)
+        for sx in x_start..x_end {
+            let px_f = sx as f32 - pill_x as f32 + 0.5;
+            let dx = if px_f < radius {
+                radius - px_f
+            } else if px_f > pw as f32 - radius {
+                px_f - (pw as f32 - radius)
             } else {
                 0.0
             };
             let dist = (dx * dx + dy * dy).sqrt() - radius;
-            if dist > 1.5 {
+
+            if dist > halo_pad as f32 {
                 continue;
             }
 
-            let cov = (1.0 - dist).clamp(0.0, 1.0);
-            let mut pixel = blend_over(px[row + sx], 11.0, 15.0, 26.0, 0.88 * cov * fade);
+            let xn = (sx - x_start) as f32 / (x_end - x_start).max(1) as f32;
+            let (br_r, br_g, br_b) = purple_neon(xn * 2.8 + t * 2.2);
 
-            if dist > -1.8 {
-                let border_a = (1.0 - (dist + 0.6).abs() / 1.4).clamp(0.0, 1.0);
-                pixel = blend_over(pixel, br_r, br_g, br_b, border_a * 0.92 * fade);
+            let mut pixel = px[row + sx];
+
+            // Outer purple drop-glow around pill
+            if dist > 0.0 {
+                let g_a = (1.0 - dist / halo_pad as f32).powf(2.4) * 0.36 * pulse * fade;
+                pixel = blend_over(pixel, br_r, br_g, br_b, g_a);
+                px[row + sx] = pixel;
+                continue;
             }
 
-            let ddx = fx - dot_cx;
-            let ddy = (py as f32 + 0.5) - dot_cy;
+            // Deep dark-violet translucent glass fill
+            let cov = (1.0 - dist.max(0.0)).clamp(0.0, 1.0);
+            pixel = blend_over(pixel, 15.0, 10.0, 28.0, 0.89 * cov * fade);
+
+            // Subtle inner top highlight
+            if py_f < ph as f32 * 0.45 && dist < -1.5 {
+                let sheen = (1.0 - py_f / (ph as f32 * 0.45)) * 0.08 * fade;
+                pixel = blend_over(pixel, 210.0, 175.0, 255.0, sheen);
+            }
+
+            // Crisp neon violet border
+            if dist > -2.0 {
+                let border_a = (1.0 - (dist + 0.8).abs() / 1.4).clamp(0.0, 1.0);
+                pixel = blend_over(pixel, br_r + 25.0, br_g + 25.0, br_b, border_a * 0.95 * fade);
+            }
+
+            // Pulsing violet-magenta live dot
+            let ddx = px_f - dot_cx;
+            let ddy = py_f - dot_cy;
             let ddist = (ddx * ddx + ddy * ddy).sqrt();
-            if ddist < 9.5 {
+            if ddist < 11.0 {
                 if ddist < 4.5 {
                     let dc = (4.5 - ddist).clamp(0.0, 1.0);
-                    pixel = blend_over(pixel, 0.0, 235.0, 255.0, dc * fade);
+                    pixel = blend_over(pixel, 224.0, 110.0, 255.0, dc * fade);
                 } else {
-                    let halo = ((9.5 - ddist) / 5.0).powf(2.0) * 0.55 * dot_pulse;
-                    pixel = blend_over(pixel, 0.0, 229.0, 255.0, halo * fade);
+                    let halo = ((11.0 - ddist) / 6.5).powf(2.0) * 0.62 * dot_pulse;
+                    pixel = blend_over(pixel, 192.0, 80.0, 255.0, halo * fade);
                 }
             }
 
-            let m = mask_pixels[py * mask_stride + px_i];
-            let text_lum = ((m >> 16) & 0xFF) as f32 / 255.0;
-            if text_lum > 0.01 {
-                pixel = blend_over(pixel, 240.0, 248.0, 255.0, text_lum * fade);
+            // Anti-aliased text
+            let pi = (sx as isize - pill_x as isize) as usize;
+            let pj = (sy as isize - pill_y as isize) as usize;
+            if pi < pw && pj < ph {
+                let m = mask_pixels[pj * mask_stride + pi];
+                let text_lum = ((m >> 16) & 0xFF) as f32 / 255.0;
+                if text_lum > 0.01 {
+                    pixel = blend_over(pixel, 246.0, 242.0, 255.0, text_lum * fade);
+                }
             }
 
             px[row + sx] = pixel;
         }
     }
 
-    // 4. Virtual Agent Cursor + Click Ripple (independent of user's mouse!)
+    // 4. Virtual Agent Cursor: motion trail + double click ripple + glowing violet arrow
     let mut dirty: Option<(usize, usize, usize, usize)> = None;
 
+    // Motion trail dots
+    let trail_len = cursor.trail.len();
+    for (idx, &(tx, ty)) in cursor.trail.iter().enumerate() {
+        let frac = (idx + 1) as f32 / (trail_len + 1) as f32;
+        let r = 2.5 + frac * 4.5;
+        let a_base = frac.powf(1.6) * 0.45 * fade;
+        let bx0 = (tx - r - 2.0).max(0.0) as usize;
+        let by0 = (ty - r - 2.0).max(0.0) as usize;
+        let bx1 = ((tx + r + 2.0) as usize).min(w);
+        let by1 = ((ty + r + 2.0) as usize).min(h);
+        for sy in by0..by1 {
+            let row = sy * w;
+            let dy = sy as f32 - ty;
+            for sx in bx0..bx1 {
+                let dx = sx as f32 - tx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < r {
+                    let fall = (1.0 - dist / r).powf(1.5);
+                    px[row + sx] = blend_over(px[row + sx], 196.0, 96.0, 255.0, fall * a_base);
+                }
+            }
+        }
+        dirty = expand_rect(dirty, (bx0, by0, bx1, by1));
+    }
+
+    // Double concentric click ripple
     if let Some((rx, ry, prog)) = cursor.ripple {
-        let max_r = 34.0f32;
-        let cur_r = 6.0 + prog * max_r;
-        let ring_alpha = (1.0 - prog).powf(1.4) * 0.85 * fade;
-        let bx0 = (rx - max_r - 4.0).max(0.0) as usize;
-        let by0 = (ry - max_r - 4.0).max(0.0) as usize;
-        let bx1 = ((rx + max_r + 4.0) as usize).min(w);
-        let by1 = ((ry + max_r + 4.0) as usize).min(h);
+        let max_r = 42.0f32;
+        let cur_r1 = 6.0 + prog * max_r;
+        let cur_r2 = 2.0 + (prog * 0.72) * max_r;
+        let ring_alpha = (1.0 - prog).powf(1.3) * 0.90 * fade;
+        let bx0 = (rx - max_r - 5.0).max(0.0) as usize;
+        let by0 = (ry - max_r - 5.0).max(0.0) as usize;
+        let bx1 = ((rx + max_r + 5.0) as usize).min(w);
+        let by1 = ((ry + max_r + 5.0) as usize).min(h);
 
         for sy in by0..by1 {
             let row = sy * w;
@@ -655,49 +738,58 @@ fn render_frame(
             for sx in bx0..bx1 {
                 let dx = sx as f32 - rx;
                 let dist = (dx * dx + dy * dy).sqrt();
-                let ring = (1.0 - (dist - cur_r).abs() / 3.2).clamp(0.0, 1.0);
-                if ring > 0.01 {
-                    px[row + sx] = blend_over(px[row + sx], 0.0, 235.0, 255.0, ring * ring_alpha);
+                let ring1 = (1.0 - (dist - cur_r1).abs() / 3.2).clamp(0.0, 1.0);
+                let ring2 = (1.0 - (dist - cur_r2).abs() / 2.2).clamp(0.0, 1.0) * 0.6;
+                let combined = (ring1 + ring2).min(1.0);
+                if combined > 0.01 {
+                    px[row + sx] =
+                        blend_over(px[row + sx], 216.0, 102.0, 255.0, combined * ring_alpha);
                 }
             }
         }
-        dirty = Some((bx0, by0, bx1, by1));
+        dirty = expand_rect(dirty, (bx0, by0, bx1, by1));
     }
 
     if cursor.visible {
         let cx = cursor.x;
         let cy = cursor.y;
-        let bx0 = (cx - 4.0).max(0.0) as usize;
-        let by0 = (cy - 4.0).max(0.0) as usize;
-        let bx1 = ((cx + 54.0) as usize).min(w);
-        let by1 = ((cy + 40.0) as usize).min(h);
+        let bx0 = (cx - 12.0).max(0.0) as usize;
+        let by0 = (cy - 12.0).max(0.0) as usize;
+        let bx1 = ((cx + 58.0) as usize).min(w);
+        let by1 = ((cy + 44.0) as usize).min(h);
 
-        // Draw crisp neon pointer arrow (tip at cx, cy)
-        // Polygon: (0,0) -> (0,22) -> (6,16) -> (14,16)
+        let (cr, cg, cb) = purple_neon(t * 2.5);
+
+        // Soft purple aura behind cursor tip + crisp neon pointer arrow
         for sy in by0..by1 {
             let row = sy * w;
             let ly = sy as f32 - cy;
             for sx in bx0..bx1 {
                 let lx = sx as f32 - cx;
+                let d_tip = (lx - 5.0).hypot(ly - 8.0);
+                if d_tip < 18.0 {
+                    let aura = (1.0 - d_tip / 18.0).powf(2.2) * 0.34 * fade;
+                    px[row + sx] = blend_over(px[row + sx], cr, cg, cb, aura);
+                }
                 if lx >= -1.5 && lx <= 18.0 && ly >= -1.5 && ly <= 25.0 {
                     let inside = point_in_cursor(lx, ly);
-                    let border = !inside && (
-                        point_in_cursor(lx - 1.2, ly)
-                            || point_in_cursor(lx + 1.2, ly)
-                            || point_in_cursor(lx, ly - 1.2)
-                            || point_in_cursor(lx, ly + 1.2)
-                    );
+                    let border = !inside
+                        && (point_in_cursor(lx - 1.3, ly)
+                            || point_in_cursor(lx + 1.3, ly)
+                            || point_in_cursor(lx, ly - 1.3)
+                            || point_in_cursor(lx, ly + 1.3));
                     if inside {
-                        px[row + sx] = blend_over(px[row + sx], 0.0, 229.0, 255.0, 0.96 * fade);
+                        px[row + sx] =
+                            blend_over(px[row + sx], cr + 30.0, cg + 35.0, 255.0, 0.97 * fade);
                     } else if border {
-                        px[row + sx] = blend_over(px[row + sx], 10.0, 14.0, 26.0, 0.95 * fade);
+                        px[row + sx] = blend_over(px[row + sx], 18.0, 10.0, 32.0, 0.96 * fade);
                     }
                 }
             }
         }
 
-        // Draw small "AI" badge next to cursor
-        let tag_x = (cx + 15.0) as usize;
+        // Purple-bordered "AI" badge next to cursor
+        let tag_x = (cx + 16.0) as usize;
         let tag_y = (cy + 16.0) as usize;
         let tw = ai_tag_mask.width as usize;
         let th = ai_tag_mask.height as usize;
@@ -716,22 +808,19 @@ fn render_frame(
                 }
                 let on_edge = tx == 0 || ty == 0 || tx + 1 == tw || ty + 1 == th;
                 let mut p = if on_edge {
-                    blend_over(px[row + sx], 0.0, 229.0, 255.0, 0.90 * fade)
+                    blend_over(px[row + sx], cr + 25.0, cg + 25.0, 255.0, 0.94 * fade)
                 } else {
-                    blend_over(px[row + sx], 12.0, 18.0, 34.0, 0.90 * fade)
+                    blend_over(px[row + sx], 18.0, 11.0, 34.0, 0.92 * fade)
                 };
                 let lum = ((tag_px[ty * tw + tx] >> 16) & 0xFF) as f32 / 255.0;
                 if lum > 0.01 {
-                    p = blend_over(p, 235.0, 250.0, 255.0, lum * fade);
+                    p = blend_over(p, 246.0, 240.0, 255.0, lum * fade);
                 }
                 px[row + sx] = p;
             }
         }
 
-        dirty = Some(match dirty {
-            Some((dx0, dy0, dx1, dy1)) => (dx0.min(bx0), dy0.min(by0), dx1.max(bx1), dy1.max(by1)),
-            None => (bx0, by0, bx1, by1),
-        });
+        dirty = expand_rect(dirty, (bx0, by0, bx1, by1));
     }
 
     dirty
@@ -742,11 +831,9 @@ fn point_in_cursor(x: f32, y: f32) -> bool {
     if x < 0.0 || y < 0.0 || y > 22.0 {
         return false;
     }
-    // Main arrow body: x <= y * 0.72 and below diagonal notch
     if y <= 15.0 {
         x <= y * 0.85
     } else {
-        // Tail cutout from (6, 15) down to (0, 22)
         let max_x = (22.0 - y) * 0.86;
         x <= max_x
     }

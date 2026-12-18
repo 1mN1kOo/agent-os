@@ -2,7 +2,8 @@
 name = "agent-os"
 version = "0.1.0"
 edition = "2021"
-description = "Ultra-fast Windows-native semantic desktop automation engine & MCP server for AI agents"
+license = "Apache-2.0"
+description = "Windows-native semantic desktop automation engine & MCP server in Rust"
 
 [dependencies]
 anyhow = "1.0"

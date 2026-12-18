@@ -47,7 +47,7 @@ enum Commands {
     Overlay {
         #[arg(long, default_value_t = 5)]
         seconds: u64,
-        #[arg(long, default_value = "Agent управляет ПК")]
+        #[arg(long, default_value = "Agent is controlling PC")]
         label: String,
     },
 }

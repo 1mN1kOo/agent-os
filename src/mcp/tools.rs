@@ -129,13 +129,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "desktop_overlay",
-            "description": "Control the on-screen neon edge glow and warning banner ('Agent управляет ПК'). The overlay activates automatically during agent actions, or can be explicitly pinned, hidden, or customized with a custom label.",
+            "description": "Control the on-screen purple neon edge glow and warning banner ('Agent is controlling PC'). The overlay activates automatically during agent actions, or can be explicitly pinned, hidden, or customized with a custom label.",
             "inputSchema": {
                 "type": "object",
                 "required": ["visible"],
                 "properties": {
                     "visible": { "type": "boolean", "description": "Show or hide the screen glow and banner" },
-                    "label": { "type": "string", "description": "Custom banner text (default: 'Agent управляет ПК')" },
+                    "label": { "type": "string", "description": "Custom banner text (default: 'Agent is controlling PC')" },
                     "pinned": { "type": "boolean", "description": "Keep overlay visible indefinitely until hidden (default: false, auto-hides after 8s of inactivity)" }
                 }
             }

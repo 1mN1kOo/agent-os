@@ -1,25 +1,29 @@
 # agent-os
 
-Движок на Rust под Windows, через который любой MCP-агент (Claude Code, Antigravity, Cursor и т.д.) может нормально и быстро управлять ПК — без цикла «сделай скриншот → угадай пиксели → промахнись → повтори».
+A Windows-native desktop automation engine and MCP server written in Rust. Built so MCP agents (Claude Code, Antigravity, Cursor, etc.) can control a PC directly through Windows UI Automation instead of looping over full-screen screenshots and guessing pixel coordinates.
 
-Вместо этого движок читает нативное дерево Windows UI Automation, выкидывает лишний шум, раздаёт элементам короткие ID (`@e1`, `@e2`, …) и дёргает нативные паттерны (`Invoke`, `Value`, `Toggle`, `Select`, `Scroll`). На Electron-приложениях вроде Discord снимок дерева занимает ~50–75 мс.
+It walks the native UIA control tree, strips out noise containers, assigns short element IDs (`@e1`, `@e2`, ...), and invokes native UIA patterns (`Invoke`, `Value`, `Toggle`, `Select`, `Expand`, `Scroll`) in milliseconds. On heavy Electron apps like Discord, a semantic snapshot takes ~50–75 ms.
 
-## Как это выглядит
+## Preview
 
-Когда агент что-то делает, по краям экрана загорается подсветка с плашкой статуса и появляется отдельный курсор `AI`. Оверлей click-through (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`), системную мышь не ворует (а при фоллбэке на `SendInput` возвращает курсор пользователя обратно).
+Whenever an agent interacts with the desktop, a click-through purple neon border and top status pill (`Agent is controlling PC`) appear along with an independent `AI` cursor (with motion trail and click ripples). The overlay uses `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`, never steals focus, and restores the user's real OS cursor after fallback input events.
 
-## Что умеет
+![Live mouse drag drawing in Firefox Private Window](assets/demo-draw.png)
 
-- **UI Automation + diff**: `desktop_snapshot` строит компактное дерево окна, `diff_only: true` и `return_diff: true` отдают только изменения между шагами. Поля с `IsPassword` маскируются как `***[REDACTED]***` и защищены от записи.
-- **Подхват контекста (`desktop_handoff`)**: фоновый поток держит в RAM последние переключения окон и изменения буфера обмена. Агент одним вызовом видит, в каком окне ты работал, где фокус и что в буфере.
-- **Мышь и клавиатура**: клики, двойной клик, удержание ЛКМ / ПКМ / СКМ (`down`, `up`, `hold`), плавный `drag`, ввод Unicode-текста, комбинации, последовательности (`ctrl+t, enter`) и удержание клавиш (`hold_ms`).
-- **Окна и буфер**: список окон, `focus`, `minimize`, `maximize`, `restore`, `close`, `move_resize`, запуск приложений/URL (`launch`), чтение/запись буфера обмена.
-- **Скриншот (`desktop_screenshot`)**: быстрый Win32 `BitBlt` → PNG (~45–55 мс), отдаётся сразу как MCP `image`-блок, если нужно что-то увидеть глазами (Canvas, видео, проверка верстки).
-- **Два транспорта MCP**: `stdio` для локального подключения агентом и `HTTP/SSE` (`/mcp`, `/sse`), если хочется держать один общий демон в фоне.
+![Independent AI cursor browsing rust-lang.org in Private Window](assets/demo-browse.png)
 
-## Сборка
+## Features
 
-Нужен Rust (проверено на 1.97, Windows 10/11):
+- **Semantic UIA tree + diff mode**: `desktop_snapshot` returns a compact accessibility tree with `@eN` handles. Pass `diff_only: true` or `return_diff: true` to receive only what changed between steps. Password fields (`IsPassword`) are redacted as `***[REDACTED]***` and blocked from accidental writes.
+- **Task handoff (`desktop_handoff`)**: A background thread keeps an in-memory ring buffer of recent window switches and clipboard updates so an agent can pick up right where you left off in a single call.
+- **Full mouse & keyboard control**: Left/right/middle clicks, double-click, button hold (`down`, `up`, `hold`), smooth `drag`, Unicode typing, hotkeys, sequences (`ctrl+t, enter`), and key holding (`hold_ms`).
+- **Window & clipboard management**: List windows, `focus`, `minimize`, `maximize`, `restore`, `close`, `move_resize`, `launch` apps/URLs, and instant clipboard `get`/`set`.
+- **Fast vision fallback (`desktop_screenshot`)**: Native Win32 `BitBlt` to PNG (~45–60 ms), returned directly as an MCP `image` block for canvases, games, or visual checks.
+- **Dual MCP transports**: `stdio` for local agent spawning and `HTTP/SSE` (`/mcp`, `/sse`) for running a shared daemon across multiple agents.
+
+## Build
+
+Requires Rust on Windows 10/11:
 
 ```powershell
 git clone https://github.com/1mN1kOo/agent-os.git
@@ -27,9 +31,9 @@ cd agent-os
 cargo build --release
 ```
 
-Бинарник соберётся в `target\release\agent-os.exe`.
+Binary output: `target\release\agent-os.exe`.
 
-## Подключение
+## Connecting to Agents
 
 **Claude Code:**
 ```powershell
@@ -48,13 +52,13 @@ claude mcp add agent-os -- C:\projects\agent-os\target\release\agent-os.exe mcp
 }
 ```
 
-**Режим общего HTTP/SSE-демона:**
+**Shared HTTP/SSE daemon:**
 ```powershell
 .\target\release\agent-os.exe serve --host 127.0.0.1 --port 7742
 ```
-Эндпоинты: `http://127.0.0.1:7742/mcp` (Streamable HTTP) и `http://127.0.0.1:7742/sse` (SSE).
+Endpoints: `http://127.0.0.1:7742/mcp` (Streamable HTTP) and `http://127.0.0.1:7742/sse` (SSE).
 
-## Быстрая проверка из терминала
+## Quick CLI Checks
 
 ```powershell
 .\target\release\agent-os.exe windows
@@ -62,17 +66,23 @@ claude mcp add agent-os -- C:\projects\agent-os\target\release\agent-os.exe mcp
 .\target\release\agent-os.exe overlay --seconds 5
 ```
 
-## Инструменты MCP
+## MCP Tools
 
-- `desktop_handoff` — активное окно, фокус, буфер обмена, недавняя активность, UI-дерево
-- `desktop_windows` — список видимых окон
-- `desktop_snapshot` — семантическое дерево UIA (`@e1..@eN`, `filter`, `diff_only`)
-- `desktop_act` — `click`, `double_click`, `right_click`, `set_value`, `focus`, `toggle`, `select`, `expand`, `collapse`, `scroll`
-- `desktop_cursor` — отдельный курсор агента: `move`, `click`, `double_click`, `down`, `up`, `hold`, `drag` (ЛКМ/ПКМ/СКМ)
-- `desktop_hotkey` — комбинации, последовательности и удержание клавиш (`hold_ms`)
-- `desktop_type` — ввод Unicode-текста
-- `desktop_window` — `focus`, `minimize`, `maximize`, `restore`, `close`, `move_resize`, `launch`
-- `desktop_clipboard` — `get` / `set`
-- `desktop_wait` — ожидание появления элемента или окна
-- `desktop_screenshot` — быстрый PNG-скриншот экрана или окна
-- `desktop_overlay` — управление свечением и плашкой статуса
+| Tool | Description |
+| --- | --- |
+| `desktop_handoff` | Active window, focused element, clipboard preview, recent activity timeline, UI tree |
+| `desktop_windows` | List visible top-level windows (`HWND`, process, title, bounds, state) |
+| `desktop_snapshot` | Semantic UIA tree (`@e1..@eN`) with `filter` and `diff_only` |
+| `desktop_act` | Native UIA actions: `click`, `double_click`, `right_click`, `set_value`, `focus`, `toggle`, `select`, `expand`, `collapse`, `scroll` |
+| `desktop_cursor` | Independent AI cursor: `move`, `click`, `double_click`, `down`, `up`, `hold`, `drag` (LMB/RMB/MMB) |
+| `desktop_hotkey` | Key combinations, comma-separated sequences, and key holding (`hold_ms`) |
+| `desktop_type` | Unicode text input into the current focus |
+| `desktop_window` | `focus`, `minimize`, `maximize`, `restore`, `close`, `move_resize`, `launch` |
+| `desktop_clipboard` | Instant clipboard `get` / `set` |
+| `desktop_wait` | Reactive wait for a matching window or UI element |
+| `desktop_screenshot` | Fast Win32 PNG screenshot returned as an MCP `image` block |
+| `desktop_overlay` | Show, hide, pin, or relabel the purple neon edge glow and status banner |
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
