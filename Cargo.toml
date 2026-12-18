@@ -1,6 +1,6 @@
 [package]
 name = "agent-os"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 license = "Apache-2.0"
 description = "Windows-native semantic desktop automation engine & MCP server in Rust"
@@ -25,6 +25,7 @@ version = "0.58"
 features = [
     "Foundation",
     "Foundation_Collections",
+    "Globalization",
     "Graphics_Imaging",
     "Media_Ocr",
     "Storage_Streams",

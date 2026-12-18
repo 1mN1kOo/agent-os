@@ -15,6 +15,7 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "hwnd": { "type": "integer", "description": "Optional target window HWND (defaults to full primary screen)" },
                     "filter": { "type": "string", "description": "Optional case-insensitive substring filter" },
+                    "lang": { "type": "string", "description": "Optional OCR BCP-47 language tag (e.g. 'en-US', 'ru-RU'). Defaults to user profile language." },
                     "max_items": { "type": "integer", "description": "Maximum lines to return (default: 120)" },
                     "x": { "type": "integer", "description": "Optional region X" },
                     "y": { "type": "integer", "description": "Optional region Y" },
@@ -243,6 +244,7 @@ pub fn dispatch(engine: &DesktopEngine, name: &str, args: Value) -> Result<Vec<V
         "desktop_ocr" => {
             let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|v| v as isize);
             let filter = args.get("filter").and_then(|v| v.as_str());
+            let lang = args.get("lang").and_then(|v| v.as_str());
             let max_items = args
                 .get("max_items")
                 .and_then(|v| v.as_u64())
@@ -257,7 +259,7 @@ pub fn dispatch(engine: &DesktopEngine, name: &str, args: Value) -> Result<Vec<V
                 _ => None,
             };
             engine.overlay.notify_activity("fast OCR scan");
-            let res = ocr::scan_screen(hwnd, region)?;
+            let res = ocr::scan_screen_lang(hwnd, region, lang)?;
             return Ok(vec![json!({
                 "type": "text",
                 "text": res.format_compact(filter, max_items)

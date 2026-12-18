@@ -62,6 +62,7 @@ impl Default for SnapshotOptions {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ElementBox {
     pub index: usize,
@@ -86,6 +87,7 @@ pub struct SnapshotResult {
     pub boxes: Vec<ElementBox>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct FocusedSummary {
     pub role: String,
@@ -102,6 +104,7 @@ pub struct ActRequest {
     pub return_diff: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ActResult {
     pub ok: bool,

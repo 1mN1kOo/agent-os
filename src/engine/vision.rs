@@ -8,7 +8,8 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowRect, IsWindow, SM_CXSCREEN, SM_CYSCREEN,
+    GetSystemMetrics, GetWindowRect, IsWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::engine::uia::ElementBox;
@@ -50,9 +51,11 @@ pub fn capture_annotated_screen(
             let h = (r.bottom - r.top).max(1);
             (r.left, r.top, w, h)
         } else {
-            let w = GetSystemMetrics(SM_CXSCREEN).max(1);
-            let h = GetSystemMetrics(SM_CYSCREEN).max(1);
-            (0, 0, w, h)
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+            (x, y, w, h)
         }
     };
 

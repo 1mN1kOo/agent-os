@@ -54,23 +54,25 @@ impl HandoffTracker {
                         }
                     }
 
-                    if let Ok(clip) = clipboard::get_text() {
-                        if !clip.is_empty() {
-                            let h = fnv1a_hash(clip.as_bytes());
-                            if h != last_clip_hash {
-                                last_clip_hash = h;
-                                let preview: String = clip.chars().take(80).collect();
-                                let suffix = if clip.chars().count() > 80 { "…" } else { "" };
-                                push_event(
-                                    &events_bg,
-                                    ActivityEvent {
-                                        timestamp: Utc::now(),
-                                        kind: "clipboard_change".into(),
-                                        detail: format!("{}{} ({} chars)", preview.replace('\n', " "), suffix, clip.chars().count()),
-                                        hwnd: None,
-                                        process: None,
-                                    },
-                                );
+                    if !clipboard::is_agent_busy() {
+                        if let Ok(clip) = clipboard::get_text() {
+                            if !clip.is_empty() {
+                                let h = fnv1a_hash(clip.as_bytes());
+                                if h != last_clip_hash {
+                                    last_clip_hash = h;
+                                    let preview: String = clip.chars().take(80).collect();
+                                    let suffix = if clip.chars().count() > 80 { "…" } else { "" };
+                                    push_event(
+                                        &events_bg,
+                                        ActivityEvent {
+                                            timestamp: Utc::now(),
+                                            kind: "clipboard_change".into(),
+                                            detail: format!("{}{} ({} chars)", preview.replace('\n', " "), suffix, clip.chars().count()),
+                                            hwnd: None,
+                                            process: None,
+                                        },
+                                    );
+                                }
                             }
                         }
                     }

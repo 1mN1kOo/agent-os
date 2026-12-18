@@ -29,6 +29,9 @@ enum Commands {
         host: String,
         #[arg(long, default_value_t = 7742)]
         port: u16,
+        /// Optional bearer token required on /mcp, /sse, and /messages
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Print semantic UI snapshot of the active (or given) window
     Snapshot {
@@ -49,6 +52,8 @@ enum Commands {
         hwnd: Option<isize>,
         #[arg(long)]
         filter: Option<String>,
+        #[arg(long)]
+        lang: Option<String>,
         #[arg(long, default_value_t = 120)]
         max_items: usize,
     },
@@ -78,9 +83,9 @@ async fn main() -> Result<()> {
             let engine = DesktopEngine::new()?;
             mcp::stdio::run_stdio(engine).await?;
         }
-        Commands::Serve { host, port } => {
+        Commands::Serve { host, port, token } => {
             let engine = DesktopEngine::new()?;
-            mcp::http::run_http(engine, &host, port).await?;
+            mcp::http::run_http(engine, &host, port, token).await?;
         }
         Commands::Snapshot {
             hwnd,
@@ -123,9 +128,10 @@ async fn main() -> Result<()> {
         Commands::Ocr {
             hwnd,
             filter,
+            lang,
             max_items,
         } => {
-            let res = crate::engine::ocr::scan_screen(hwnd, None)?;
+            let res = crate::engine::ocr::scan_screen_lang(hwnd, None, lang.as_deref())?;
             print!("{}", res.format_compact(filter.as_deref(), max_items));
         }
         Commands::Overlay { seconds, label } => {

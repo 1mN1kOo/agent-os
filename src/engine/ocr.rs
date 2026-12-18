@@ -1,5 +1,9 @@
 use anyhow::{anyhow, Result};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::Instant;
+use windows::core::HSTRING;
+use windows::Globalization::Language;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
@@ -10,9 +14,15 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, GetWindowRect, IsWindow, SM_CXSCREEN, SM_CYSCREEN,
+    GetSystemMetrics, GetWindowRect, IsWindow, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
+thread_local! {
+    static OCR_CACHE: RefCell<HashMap<String, OcrEngine>> = RefCell::new(HashMap::new());
+}
+
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct OcrItem {
     pub text: String,
@@ -26,6 +36,7 @@ pub struct OcrItem {
 
 pub struct OcrResult {
     pub items: Vec<OcrItem>,
+    pub lang: String,
     pub capture_ms: u128,
     pub ocr_ms: u128,
     pub total_ms: u128,
@@ -37,9 +48,10 @@ impl OcrResult {
     pub fn format_compact(&self, filter: Option<&str>, max_items: usize) -> String {
         let filter_lower = filter.map(|f| f.to_lowercase());
         let mut out = format!(
-            "[OCR {}x{} | capture {}ms + ocr {}ms = {}ms | {} lines]\n",
+            "[OCR {}x{} lang={} | capture {}ms + ocr {}ms = {}ms | {} lines]\n",
             self.width,
             self.height,
+            self.lang,
             self.capture_ms,
             self.ocr_ms,
             self.total_ms,
@@ -53,7 +65,10 @@ impl OcrResult {
                 }
             }
             if emitted >= max_items {
-                out.push_str(&format!("... (+{} more)\n", self.items.len().saturating_sub(emitted)));
+                out.push_str(&format!(
+                    "... (+{} more)\n",
+                    self.items.len().saturating_sub(emitted)
+                ));
                 break;
             }
             out.push_str(&format!("\"{}\" @({},{})\n", item.text, item.cx, item.cy));
@@ -64,7 +79,6 @@ impl OcrResult {
 
     pub fn find_first(&self, query: &str) -> Option<&OcrItem> {
         let q = query.to_lowercase();
-        // Prefer exact match first, then substring match
         self.items
             .iter()
             .find(|i| i.text.to_lowercase() == q)
@@ -72,8 +86,41 @@ impl OcrResult {
     }
 }
 
-/// Capture screen/window directly into BGRA memory (no PNG encoding) and run native Windows.Media.Ocr.
+fn get_or_create_engine(lang: Option<&str>) -> Result<(OcrEngine, String)> {
+    let key = lang.unwrap_or("default").to_string();
+    OCR_CACHE.with(|cache| {
+        if let Some(eng) = cache.borrow().get(&key) {
+            return Ok((eng.clone(), key.clone()));
+        }
+        let eng = if let Some(tag) = lang {
+            let l = Language::CreateLanguage(&HSTRING::from(tag))
+                .map_err(|e| anyhow!("Invalid OCR language tag '{}': {}", tag, e))?;
+            OcrEngine::TryCreateFromLanguage(&l).map_err(|e| {
+                anyhow!(
+                    "OCR language '{}' is not installed on this Windows machine: {}",
+                    tag,
+                    e
+                )
+            })?
+        } else {
+            OcrEngine::TryCreateFromUserProfileLanguages()
+                .map_err(|e| anyhow!("OcrEngine::TryCreateFromUserProfileLanguages failed: {}", e))?
+        };
+        cache.borrow_mut().insert(key.clone(), eng.clone());
+        Ok((eng, key))
+    })
+}
+
+/// Capture screen/window (multi-monitor virtual desktop when hwnd=None) directly into BGRA and run cached Windows.Media.Ocr.
 pub fn scan_screen(hwnd: Option<isize>, region: Option<(i32, i32, i32, i32)>) -> Result<OcrResult> {
+    scan_screen_lang(hwnd, region, None)
+}
+
+pub fn scan_screen_lang(
+    hwnd: Option<isize>,
+    region: Option<(i32, i32, i32, i32)>,
+    lang: Option<&str>,
+) -> Result<OcrResult> {
     let t0 = Instant::now();
 
     let (origin_x, origin_y, src_w, src_h) = if let Some((rx, ry, rw, rh)) = region {
@@ -91,9 +138,12 @@ pub fn scan_screen(hwnd: Option<isize>, region: Option<(i32, i32, i32, i32)>) ->
                 let h = (r.bottom - r.top).max(1);
                 (r.left, r.top, w, h)
             } else {
-                let w = GetSystemMetrics(SM_CXSCREEN).max(1);
-                let h = GetSystemMetrics(SM_CYSCREEN).max(1);
-                (0, 0, w, h)
+                // Virtual desktop bounds (covers all connected monitors)
+                let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+                let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+                (x, y, w, h)
             }
         }
     };
@@ -112,7 +162,7 @@ pub fn scan_screen(hwnd: Option<isize>, region: Option<(i32, i32, i32, i32)>) ->
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: src_w,
-                biHeight: -src_h, // top-down
+                biHeight: -src_h,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -141,7 +191,6 @@ pub fn scan_screen(hwnd: Option<isize>, region: Option<(i32, i32, i32, i32)>) ->
         blt_res.map_err(|e| anyhow!("BitBlt failed: {}", e))?;
     }
 
-    // Ensure alpha channel is 255 (BitBlt leaves alpha 0 on some surfaces)
     for px in bgra.chunks_exact_mut(4) {
         px[3] = 255;
     }
@@ -165,8 +214,7 @@ pub fn scan_screen(hwnd: Option<isize>, region: Option<(i32, i32, i32, i32)>) ->
     )
     .map_err(|e| anyhow!("CreateCopyFromBuffer failed: {}", e))?;
 
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages()
-        .map_err(|e| anyhow!("OcrEngine::TryCreateFromUserProfileLanguages failed: {}", e))?;
+    let (engine, used_lang) = get_or_create_engine(lang)?;
 
     let ocr_res = engine
         .RecognizeAsync(&bitmap)
@@ -228,6 +276,7 @@ pub fn scan_screen(hwnd: Option<isize>, region: Option<(i32, i32, i32, i32)>) ->
 
     Ok(OcrResult {
         items,
+        lang: used_lang,
         capture_ms,
         ocr_ms,
         total_ms,
